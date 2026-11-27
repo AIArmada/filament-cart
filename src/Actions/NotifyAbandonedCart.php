@@ -2,36 +2,47 @@
 
 declare(strict_types=1);
 
-namespace AIArmada\FilamentCart\Listeners;
+namespace AIArmada\FilamentCart\Actions;
 
 use AIArmada\Cart\Events\CartAbandoned;
-use AIArmada\Cart\Snapshots\CartSnapshot;
+use AIArmada\Cart\Features\Snapshots\Models\CartSnapshot;
+use AIArmada\Cart\Runtime\CartInstanceManager;
 use AIArmada\Checkout\Models\CheckoutSession;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\FilamentCart\Notifications\CartAbandonedNotification;
-use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Notification;
+use Throwable;
 
-final class SendCartAbandonedNotification implements ShouldQueue
+final readonly class NotifyAbandonedCart
 {
-    public function handle(CartAbandoned $event): void
+    public function execute(CartAbandoned $event): void
     {
         if (! class_exists(CheckoutSession::class)) {
             return;
         }
 
-        $owner = OwnerContext::fromTypeAndId($event->ownerType, $event->ownerId);
+        try {
+            $owner = OwnerContext::fromTypeAndIdOrFail($event->ownerType, $event->ownerId);
+        } catch (Throwable) {
+            return;
+        }
 
-        $cart = OwnerContext::withOwner($owner, function () use ($event): ?CartSnapshot {
-            return CartSnapshot::query()->find($event->cartId);
+        $cart = OwnerContext::withOwner($owner, function () use ($event, $owner): ?CartSnapshot {
+            return CartSnapshot::query()->forOwner($owner, false)->find($event->cartId);
         });
 
         if ($cart === null) {
             return;
         }
 
-        $session = $this->findLatestSession($cart, $owner);
+        $liveCartId = $this->resolveLiveCartId($cart, $owner);
+
+        if ($liveCartId === null) {
+            return;
+        }
+
+        $session = $this->findLatestSession($liveCartId, $owner);
 
         if ($session === null) {
             return;
@@ -60,11 +71,21 @@ final class SendCartAbandonedNotification implements ShouldQueue
         ]));
     }
 
-    private function findLatestSession(CartSnapshot $cart, ?Model $owner): ?CheckoutSession
+    private function resolveLiveCartId(CartSnapshot $snapshot, ?Model $owner): ?string
     {
-        return OwnerContext::withOwner($owner, function () use ($cart): ?CheckoutSession {
+        return OwnerContext::withOwner($owner, function () use ($snapshot): ?string {
+            $cart = app(CartInstanceManager::class)->resolve($snapshot->instance, $snapshot->identifier);
+
+            return $cart->getId();
+        });
+    }
+
+    private function findLatestSession(string $liveCartId, ?Model $owner): ?CheckoutSession
+    {
+        return OwnerContext::withOwner($owner, function () use ($liveCartId, $owner): ?CheckoutSession {
             return CheckoutSession::query()
-                ->where('cart_id', $cart->getKey())
+                ->forOwner($owner, false)
+                ->where('cart_id', $liveCartId)
                 ->latest()
                 ->first();
         });
